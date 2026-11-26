@@ -230,3 +230,43 @@ def test_mad_sumthreshold_nan():
     mask = rfi.mad_sumthreshold_mask(y, flag, freq, **SMALL)
     assert mask[:, 400:410].all()
     assert np.array_equal(mask, ref)
+
+
+def _hi_like(nfreq=4, ntime=2000, seed=3):
+    """Radiometer-ratio-like data: noise 1.4e-3 around 1.024, with a smooth
+    sky-like bump (a Gaussian over time, 1 % high, ~60 samples FWHM)."""
+    rng = np.random.default_rng(seed)
+    t = np.arange(ntime)
+    bump = 0.01 * np.exp(-0.5 * ((t - 900) / 26.0) ** 2)
+    return 1.024 + bump[np.newaxis, :] + 1.4e-3 * rng.standard_normal((nfreq, ntime))
+
+
+def test_time_mad_mask_keeps_smooth_signal_flags_spikes():
+    y = _hi_like()
+    spikes = [(0, 100), (1, 880), (2, 905), (3, 1500)]  # two of them on the bump
+    for c, t in spikes:
+        y[c, t] += 0.05
+    flag = np.zeros(y.shape, dtype=bool)
+    flag[:, 1700:1720] = True  # missing data stays flagged
+
+    mask = rfi.time_mad_mask(y, flag, window=31, mad_window=181, nsigma=5.0)
+
+    for c, t in spikes:
+        assert mask[c, t]
+    assert mask[:, 1700:1720].all()
+    # The smooth bump is not flagged: only the spikes and a few noise samples
+    other = mask.copy()
+    other[:, 1700:1720] = False
+    for c, t in spikes:
+        other[c, t] = False
+    assert other[:, 800:1000].mean() < 0.01
+    assert other.mean() < 1e-3
+
+
+def test_time_mad_mask_nan_and_steady_offset():
+    y = _hi_like()
+    y[1, 50] = np.nan
+    y[2] += 0.02  # a steady offset of one channel is invisible along time
+    mask = rfi.time_mad_mask(y, np.zeros(y.shape, dtype=bool))
+    assert mask[1, 50]
+    assert mask[2].mean() < 1e-3

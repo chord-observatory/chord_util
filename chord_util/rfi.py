@@ -25,6 +25,7 @@ Masks from the data
 
 - :py:meth:`mask_1d`
 - :py:meth:`mad_sumthreshold_mask`
+- :py:meth:`time_mad_mask`
 """
 
 from __future__ import annotations
@@ -586,4 +587,67 @@ def mad_sumthreshold_mask(
 
     if return_stats:
         return current, stats
+    return current
+
+
+def time_mad_mask(
+    y: np.ndarray,
+    flag: np.ndarray,
+    window: int = 31,
+    mad_window: int = 181,
+    nsigma: float = 5.0,
+    niter: int = 3,
+    rho: float = 1.5,
+) -> np.ndarray:
+    """Flag outliers of each channel along time only.
+
+    For channels whose level changes with the sky, such as the Galactic HI line,
+    where comparing a channel with its neighbours in frequency flags the sky
+    itself. For thresholds decreasing as ``nsigma * rho**k`` (k = niter-1, ..., 0),
+    the background of each channel is its moving weighted median over `window`
+    samples, the noise 1.4826 times the moving weighted median of the absolute
+    residual over `mad_window` samples, and samples whose residual exceeds the
+    threshold are flagged. Samples flagged at one threshold are left out of the
+    medians at the next.
+
+    A signal that stays constant in time (a steady tone) is not flagged.
+
+    Parameters
+    ----------
+    y : np.ndarray[nfreq, ntime]
+        Real data, e.g. the radiometer ratio.
+    flag : np.ndarray[nfreq, ntime]
+        Initial flag (True = ignore), e.g. missing data. Non-finite samples of
+        `y` are also flagged.
+    window : int
+        Samples in the moving median of the background. Shorter than the time
+        over which the signal of interest changes (for HI, a beam crossing),
+        long enough to be robust to bursts of RFI.
+    mad_window : int
+        Samples in the moving median of the noise.
+    nsigma : float
+        Final threshold in standard deviations.
+    niter : int
+        Number of iterations.
+    rho : float
+        Factor by which the threshold drops at each iteration.
+
+    Returns
+    -------
+    mask : np.ndarray[nfreq, ntime]
+        True for flagged samples, including the initial `flag`.
+    """
+    y = np.array(y, dtype=np.float64)
+    current = np.array(flag, dtype=bool) | ~np.isfinite(y)
+    y[current] = 0.0
+
+    for threshold in nsigma * rho ** np.arange(niter)[::-1]:
+        w = np.ascontiguousarray(~current, dtype=np.float64)
+        background = median.moving_weighted_median(y, w, (1, window))
+        ady = np.abs(y - background)
+        sigma = MAD_TO_RMS * median.moving_weighted_median(ady, w, (1, mad_window))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            new = np.where(sigma > 0, ady / sigma, 0.0) > threshold
+        current |= new
+
     return current
