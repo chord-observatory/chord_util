@@ -8,6 +8,9 @@ Submodules
     :toctree: _autosummary
 
     andata
+    cal_utils
+    hi
+    layout
     rfi
 """
 

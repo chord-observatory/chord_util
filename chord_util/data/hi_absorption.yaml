@@ -1,0 +1,14 @@
+# LSR velocity ranges (km/s, radio convention) of the Galactic HI absorption towards
+# the calibrators, with a margin. Read by chord_util.hi.absorption_vlsr; keys are
+# names of chord_ephem.sources.
+TAU_A:
+  v_lsr: [-20.0, 20.0]
+  comment: >-
+    Local gas, absorption at about -1 to +11 km/s. Seen with CHORD in 1420.312 and
+    1420.508 MHz (-5.8/-5.9 % on 2026-11-06, -3.5/-9.2 % on 2026-10-29).
+CYG_A:
+  v_lsr: [-100.0, 20.0]
+  comment: Local gas, Perseus arm and outer arm, about -90 to +10 km/s.
+CAS_A:
+  v_lsr: [-60.0, 10.0]
+  comment: Local gas and Perseus arm, about -50 to +5 km/s.
