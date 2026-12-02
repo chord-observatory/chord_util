@@ -41,7 +41,11 @@ A :class:`CorrData` built from X-engine files holds:
 - ``flags/element_flags`` : (freq, input, time) the raw X-engine element flags.
 - ``digital_gain`` : (freq, input) the F-engine gains that were divided out.
 - ``bin_*``, ``time_center_*``, ``fpga_start_tick``, ``frame_length_fpga_ticks``,
-  ``rfi_frame_excision_*``, ``file_index`` : per-time information.
+  ``file_index`` : per-time information.
+- ``rfi_frame_excision_enabled``, ``rfi_frame_excision_num`` : (freq, time), and
+  ``rfi_frame_excision_threshold``, ``rfi_frame_excision_fraction`` : (freq, time,
+  threshold), the settings of the RFI frame excision (per time in files before
+  acq_20261106_225704, then copied to every frequency).
 - ``input_info/*`` : per-input description (label, type, pol, dish index, grid
   position, feed position).
 - ``dish_positions_in_grid_coords``, ``config_json`` : telescope layout and the
@@ -217,11 +221,18 @@ TIME_DATASETS = (
     "time_center_ut1_ns",
     "fpga_start_tick",
     "frame_length_fpga_ticks",
-    "rfi_frame_excision_enabled",
-    "rfi_frame_excision_num",
-    "rfi_frame_excision_threshold",
-    "rfi_frame_excision_fraction",
 )
+
+# Settings of the RFI frame excision, read as (freq, time) and, for those with a
+# threshold axis, (freq, time, threshold). The files have them per time until
+# acq_20261106_022138 and per (freq, time) from acq_20261106_225704; per-time values
+# are copied to every frequency.
+EXCISION_DATASETS = {
+    "rfi_frame_excision_enabled": (bool, False),
+    "rfi_frame_excision_num": (np.int32, False),
+    "rfi_frame_excision_threshold": (np.float32, True),
+    "rfi_frame_excision_fraction": (np.float32, True),
+}
 
 # Per-element tables under the raw `/index_map`, stored under `input_info/`
 INPUT_TABLES = (
@@ -1706,6 +1717,13 @@ def andata_from_xengine(
         shape = tuple(axis_len[ax] for ax in axes)
         arrays[name] = np.zeros(shape, dtype=info["dtypes"][name])
 
+    excision = info["excision"]
+    if excision is not None:
+        nthr = excision[0]["nthreshold"]
+        for name, (dtype, has_thr) in EXCISION_DATASETS.items():
+            shape = (nfreq, ntime) + ((nthr,) if has_thr else ())
+            arrays[name] = np.zeros(shape, dtype=dtype)
+
     gain = np.zeros((nfreq, ninput), dtype=np.complex128)
     gain_key = None
     denom = None
@@ -1752,6 +1770,15 @@ def andata_from_xengine(
                 missing = (fa == 0) | (fl >= 1.0)
                 arrays["flags/vis_weight"][..., tsl] *= ~missing[:, np.newaxis, :]
 
+            # RFI frame excision settings, per (freq, time) or per time
+            if excision is not None:
+                for name in EXCISION_DATASETS:
+                    if excision[ii]["per_freq"]:
+                        arr = np.compress(tsel, fh[name][fslab][fsub], axis=1)
+                    else:
+                        arr = np.compress(tsel, fh[name][:], axis=0)
+                    arrays[name][:, tsl] = arr
+
         # Divide out the gains, scaling the weights to match
         if apply_gain and denom is not None:
             good = denom != 0
@@ -1778,10 +1805,8 @@ def andata_from_xengine(
     data.create_index_map("xyz", np.array(["x", "y", "z"]))
     data.create_index_map("grid_xy", np.array(["x", "y"]))
     data.create_index_map("dish", np.arange(len(info["dish_positions"])))
-    data.create_index_map(
-        "threshold",
-        np.arange(info["time_datasets"]["rfi_frame_excision_threshold"].shape[1]),
-    )
+    if excision is not None:
+        data.create_index_map("threshold", np.arange(excision[0]["nthreshold"]))
     data.create_index_map("config", np.arange(len(info["config_json"])))
     data.create_index_map(
         "file", np.array([os.path.basename(f) for f in info["files"]])
@@ -1798,7 +1823,10 @@ def andata_from_xengine(
     for name, arr in arrays.items():
         if name == "flags/element_flags" and name not in dsets:
             continue
-        _add(name, arr, CORR_DATASETS[name][1])
+        if name in EXCISION_DATASETS:
+            _add(name, arr, ("freq", "time", "threshold")[: arr.ndim])
+        else:
+            _add(name, arr, CORR_DATASETS[name][1])
 
     if "flags/inputs" in dsets:
         eflags = arrays["flags/element_flags"]
@@ -1809,8 +1837,7 @@ def andata_from_xengine(
         _add("digital_gain", gain.astype(np.complex64), ("freq", "input"))
 
     for name in TIME_DATASETS:
-        arr = info["time_datasets"][name][time_mask]
-        _add(name, arr, ("time", "threshold") if arr.ndim == 2 else ("time",))
+        _add(name, info["time_datasets"][name][time_mask], ("time",))
     _add("file_index", info["file_index"][time_mask], ("time",))
 
     input_axes = {
@@ -1885,6 +1912,14 @@ def _scan_xengine_files(files, normalise_gain=True, crs_board_remap=None):
                 {
                     "abs_file_idx": int(fh.attrs["abs_file_idx"]),
                     "time_datasets": {name: fh[name][:] for name in TIME_DATASETS},
+                    "excision": (
+                        {
+                            "per_freq": fh["rfi_frame_excision_num"].ndim == 2,
+                            "nthreshold": fh["rfi_frame_excision_threshold"].shape[-1],
+                        }
+                        if all(name in fh for name in EXCISION_DATASETS)
+                        else None
+                    ),
                     "prod": fh["index_map/prod"][:],
                     "label": [
                         typeutils.bytes_to_unicode(x) for x in fh["index_map/label"][:]
@@ -1972,6 +2007,15 @@ def _scan_xengine_files(files, normalise_gain=True, crs_board_remap=None):
         g = g[:, input_tables["type"] == INPUT_TYPE_DISH]
         gain_norm = float(np.median(g[g > 0])) if np.any(g > 0) else 1.0
 
+    # The RFI frame excision settings, if every file has them
+    excision = [i["excision"] for i in per_file]
+    if any(e is None for e in excision):
+        excision = None
+    elif len({e["nthreshold"] for e in excision}) > 1:
+        raise AnDataError(
+            "The files have different numbers of RFI excision thresholds."
+        )
+
     gain_keys = [i["gain_key"] for i in per_file]
     if len(set(gain_keys)) > 1:
         logger.warning(
@@ -1992,6 +2036,7 @@ def _scan_xengine_files(files, normalise_gain=True, crs_board_remap=None):
         "valid": valid,
         "time": t_ns * 1e-9,
         "time_datasets": time_datasets,
+        "excision": excision,
         "file_index": np.concatenate(
             [np.full(v.sum(), ii, dtype=np.int32) for ii, v in enumerate(valid)]
         ),

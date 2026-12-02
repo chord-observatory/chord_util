@@ -214,9 +214,41 @@ def test_default_datasets(data):
         assert name not in data
     for name in ["vis", "eval", "evec", "erms", "digital_gain", "config_json"]:
         assert name in data.datasets
-    for name in andata.TIME_DATASETS:
+    for name in [*andata.TIME_DATASETS, *andata.EXCISION_DATASETS]:
         assert name in data.datasets
     assert "bf_mask" not in data._data
+
+
+def _check_excision(data, truth):
+    num, thr = truth["excision_num"], truth["excision_threshold"]
+    assert list(data["rfi_frame_excision_num"].attrs["axis"]) == ["freq", "time"]
+    assert list(data["rfi_frame_excision_threshold"].attrs["axis"]) == [
+        "freq",
+        "time",
+        "threshold",
+    ]
+    assert np.array_equal(data["rfi_frame_excision_num"][:], num)
+    assert np.array_equal(data["rfi_frame_excision_enabled"][:], num % 2 == 0)
+    assert np.array_equal(data["rfi_frame_excision_threshold"][:], thr)
+    assert np.allclose(data["rfi_frame_excision_fraction"][:], thr / 10)
+    assert len(data.index_map["threshold"]) == thr.shape[-1]
+
+
+def test_excision_per_time(data, truth):
+    """Per-time settings (files before acq_20261106_225704) copied to every freq."""
+    _check_excision(data, truth)
+
+
+@pytest.mark.parametrize("per_freq", [True, [False, True, True]])
+def test_excision_per_freq(tmp_path, per_freq):
+    """Per-(freq, time) settings (from acq_20261106_225704), also mixed with
+    per-time files, and with a frequency selection."""
+    files, truth = testing.make_xengine_files(tmp_path, excision_per_freq=per_freq)
+    _check_excision(andata.CorrData.from_acq_h5(files), truth)
+    sel = andata.CorrData.from_acq_h5(files, freq_sel=slice(3, 11, 2))
+    assert np.array_equal(
+        sel["rfi_frame_excision_num"][:], truth["excision_num"][3:11:2]
+    )
 
 
 def test_attributes(data, files):

@@ -89,6 +89,7 @@ def make_xengine_files(
     change_gains=False,
     complex_gains=False,
     acquisition="acq_20260911_232919_986789057",
+    excision_per_freq=False,
     seed=1234,
 ):
     """Write synthetic X-engine files and return the data they encode.
@@ -127,6 +128,10 @@ def make_xengine_files(
         gains check the conjugation convention of the readers.
     acquisition : str
         Name of the acquisition directory.
+    excision_per_freq : bool or list of bool
+        Write the RFI frame excision settings per (freq, time), as the files from
+        acq_20261106_225704 on, instead of per time; one value for every file or one
+        per file. The settings differ between frequencies only if per (freq, time).
     seed : int
         Random seed.
 
@@ -231,6 +236,18 @@ def make_xengine_files(
     t_ut1_ns = t_inst_ns - int(J2000_UNIX_S * 1e9)
     bin_abs = 84483820 + np.arange(ntot, dtype=np.uint64)
 
+    # RFI frame excision settings, distinct in every time bin (and frequency, for
+    # the files that have them per frequency)
+    if isinstance(excision_per_freq, bool):
+        excision_per_freq = [excision_per_freq] * nfile
+    exc_num = np.zeros((nfreq, ntot), dtype=np.int32)
+    for fi, per_freq in enumerate(excision_per_freq):
+        tsl = slice(fi * ntime, (fi + 1) * ntime)
+        exc_num[:, tsl] = np.arange(ntot)[tsl]
+        if per_freq:
+            exc_num[:, tsl] += 100 * np.arange(1, nfreq + 1)[:, np.newaxis]
+    exc_thr = (exc_num[..., np.newaxis] + 0.5 * np.arange(8)).astype(np.float32)
+
     files = []
     it = 0  # index into the filled samples
     for fi in range(nfile):
@@ -288,6 +305,11 @@ def make_xengine_files(
                 gain_freq=gain_freq,
                 update=archive_of_file[fi],
                 remap=crs_board_remap if record_remap else None,
+                excision=(
+                    (exc_num[:, tsl], exc_thr[:, tsl])
+                    if excision_per_freq[fi]
+                    else (exc_num[0, tsl], exc_thr[0, tsl])
+                ),
             )
         files.append(fname)
 
@@ -307,6 +329,8 @@ def make_xengine_files(
         "input_flags": (element_flags > 0).any(axis=0).astype(np.float32),
         "file_index": np.repeat(np.arange(nfile), ntime)[filled],
         "crs_board_remap": list(crs_board_remap),
+        "excision_num": exc_num[:, filled],
+        "excision_threshold": exc_thr[:, filled],
     }
     return files, truth
 
@@ -331,6 +355,7 @@ def _write_file(
     gain_freq,
     update,
     remap,
+    excision,
 ):
     """Write one file in the kotekan ``hdf5N2Write`` CHORD layout."""
     nfreq, nprod, ntime = vis.shape
@@ -465,20 +490,16 @@ def _write_file(
         ("bin_yp_as", np.full(ntime, 0.33)),
         ("fpga_start_tick", np.arange(ntime, dtype=np.uint64) * frame_length),
         ("frame_length_fpga_ticks", np.full(ntime, frame_length, dtype=np.uint64)),
-        ("rfi_frame_excision_enabled", np.zeros(ntime, dtype=bool)),
-        ("rfi_frame_excision_num", np.zeros(ntime, dtype=np.int32)),
     ]:
         dset(name, arr, ["time"])
-    dset(
-        "rfi_frame_excision_threshold",
-        np.zeros((ntime, 8), np.float32),
-        ["time", "threshold"],
-    )
-    dset(
-        "rfi_frame_excision_fraction",
-        np.zeros((ntime, 8), np.float32),
-        ["time", "threshold"],
-    )
+
+    # RFI frame excision settings, per time or per (freq, time)
+    num, thr = excision
+    axes = ["frequency", "time"] if num.ndim == 2 else ["time"]
+    dset("rfi_frame_excision_enabled", num % 2 == 0, axes)
+    dset("rfi_frame_excision_num", num, axes)
+    dset("rfi_frame_excision_threshold", thr, axes + ["threshold"])
+    dset("rfi_frame_excision_fraction", thr / 10, axes + ["threshold"])
 
     # A beamformer mask with its own time axis, which readers should ignore
     fh.create_group("bf_mask")
