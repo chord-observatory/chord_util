@@ -1418,3 +1418,426 @@ def interpolate_gain_quiet(*args, **kwargs):
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", category=ConvergenceWarning, module="sklearn")
         return interpolate_gain(*args, **kwargs)
+
+
+def gain_delay(freq, gain, flag):
+    """Estimate the delay of the gain of a single input.
+
+    The delay is the one that maximises the amplitude of the delay spectrum of the
+    normalised gain, ``|sum_k g_k / |g_k| exp(-2 pi i freq_k tau)|``, over the valid
+    frequencies.  It is first located on the grid of an FFT (padded by a factor of 16)
+    and then refined on a finer grid around the peak.
+
+    Parameters
+    ----------
+    freq : np.ndarray[nfreq,]
+        Frequencies in MHz.  Must be on a regular grid, but may contain gaps.
+    gain : np.ndarray[nfreq,]
+        Complex gain of the input.
+    flag : np.ndarray[nfreq,]
+        Boolean array indicating the good (True) and bad (False) gains.
+
+    Returns
+    -------
+    tau : float
+        Delay in microseconds.  Zero if there are fewer than two good gains.
+    """
+    if np.sum(flag) < 2:
+        return 0.0
+
+    # Place the normalised gains on the regular frequency grid
+    df = np.median(np.diff(freq))
+    index = np.rint((freq - freq[0]) / df).astype(int)
+
+    phasor = np.zeros(index[-1] + 1, dtype=np.complex128)
+    phasor[index[flag]] = gain[flag] / np.abs(gain[flag])
+
+    # Coarse estimate from the peak of the zero-padded FFT
+    nfft = 2 ** int(np.ceil(np.log2(16 * phasor.size)))
+    tau_grid = np.fft.fftfreq(nfft, df)
+    tau0 = tau_grid[np.argmax(np.abs(np.fft.fft(phasor, nfft)))]
+
+    # Refine within two FFT bins of the peak
+    tau_fine = tau0 + np.linspace(-2.0, 2.0, 401) / (nfft * df)
+    spectrum = np.exp(-2.0j * np.pi * np.outer(tau_fine, freq[flag])) @ (
+        gain[flag] / np.abs(gain[flag])
+    )
+
+    return tau_fine[np.argmax(np.abs(spectrum))]
+
+
+def log_gain(freq, gain, flag, max_step=2.0):
+    """Complex logarithm of the gain of a single input, with the phase unwrapped.
+
+    Returns ``ln|g| + i phi``.  The phase is unwrapped after removing the delay of the
+    input (see `gain_delay`), first within each contiguous block of good frequencies
+    and then from one block to the next, and the delay is then added back.  As a
+    result the phase follows the delay across gaps in the data.  Unwrapping the phase
+    without removing the delay would take the shortest path across a gap, which is
+    wrong once the delay rotates the phase by more than half a turn across the gap.
+
+    Parameters
+    ----------
+    freq : np.ndarray[nfreq,]
+        Frequencies in MHz.  Must be on a regular grid, but may contain gaps.
+    gain : np.ndarray[nfreq,]
+        Complex gain of the input.
+    flag : np.ndarray[nfreq,]
+        Boolean array indicating the good (True) and bad (False) gains.
+    max_step : float
+        Blocks of good frequencies are separated by gaps larger than this (MHz).
+
+    Returns
+    -------
+    lgain : np.ndarray[nfreq,]
+        Log amplitude (real part) and unwrapped phase in radians (imaginary part)
+        for the good frequencies.  Zero for the bad frequencies.
+    """
+    lgain = np.zeros(freq.size, dtype=np.complex128)
+
+    good = np.flatnonzero(flag)
+    if good.size == 0:
+        return lgain
+
+    fgood = freq[good]
+
+    # Remove the delay
+    tau = gain_delay(freq, gain, flag)
+    phase = np.angle(gain[good] * np.exp(-2.0j * np.pi * fgood * tau))
+
+    # Unwrap within each block of good frequencies, then align each block to the
+    # end of the previous one
+    blocks = np.split(
+        np.arange(good.size), np.flatnonzero(np.diff(fgood) > max_step) + 1
+    )
+
+    unwrapped = np.empty(good.size, dtype=np.float64)
+    for bb, block in enumerate(blocks):
+        ph = np.unwrap(phase[block])
+        if bb > 0:
+            last = unwrapped[blocks[bb - 1][-1]]
+            ph += 2.0 * np.pi * np.round((last - ph[0]) / (2.0 * np.pi))
+        unwrapped[block] = ph
+
+    # Add the delay back
+    lgain[good] = np.log(np.abs(gain[good])) + 1.0j * (
+        unwrapped + 2.0 * np.pi * fgood * tau
+    )
+
+    return lgain
+
+
+def _white_noise_variance(y, flag):
+    """Estimate the variance of the channel-to-channel noise of a spectrum.
+
+    Uses the second difference ``y[k] - (y[k-1] + y[k+1]) / 2``, which removes the
+    structure that is smooth in frequency, and a robust (MAD) estimate of its scale.
+    This is the noise term used in the gaussian process regression of the log gain.
+    The weights of the measured gains are not used for this purpose: they are the
+    uncertainties of the transit fits, which are correlated between neighbouring
+    frequencies and are much larger than the scatter of the gains from one frequency
+    to the next.
+
+    Parameters
+    ----------
+    y : np.ndarray[nfreq,]
+        Complex spectrum.
+    flag : np.ndarray[nfreq,]
+        Boolean array indicating the good (True) and bad (False) values.
+
+    Returns
+    -------
+    var : float
+        Variance of the noise in each of the real and imaginary parts.  NaN if there
+        are fewer than 10 sets of three consecutive good values.
+    """
+    valid = flag[1:-1] & flag[:-2] & flag[2:]
+    if np.sum(valid) < 10:
+        return np.nan
+
+    # The variance of the second difference is 1.5 times the noise variance
+    d2 = (y[1:-1] - 0.5 * (y[:-2] + y[2:]))[valid] / np.sqrt(1.5)
+
+    def mad_var(x):
+        return (1.4826 * np.median(np.abs(x - np.median(x)))) ** 2
+
+    return 0.5 * (mad_var(d2.real) + mad_var(d2.imag))
+
+
+def _training_frequencies(freq, flag, gap, window, near, max_train):
+    """Select the good frequencies used to interpolate across a gap.
+
+    All good frequencies within `near` MHz of the gap are used.  Those farther away,
+    but within max(`window`, 2 x gap width) MHz of the gap, are thinned (every n-th
+    frequency) so that at most `max_train` frequencies are used in total.
+
+    Parameters
+    ----------
+    freq : np.ndarray[nfreq,]
+        Frequencies in MHz.
+    flag : np.ndarray[nfreq,]
+        Boolean array indicating the good (True) and bad (False) gains.
+    gap : np.ndarray[nfreq,]
+        Boolean array that is True for the frequencies in the gap.
+    window : float
+        Frequencies within max(window, 2 x gap width) MHz of the gap are considered.
+    near : float
+        Frequencies within this distance from the gap (MHz) are always used.
+    max_train : int
+        Maximum number of frequencies, approximately.  At least 50 of the more
+        distant frequencies are kept.
+
+    Returns
+    -------
+    train : np.ndarray[nfreq,]
+        Boolean array that is True for the frequencies to use.
+    """
+    df = np.median(np.diff(freq))
+
+    fstart, fstop = freq[gap].min(), freq[gap].max()
+    width = fstop - fstart + df
+    margin = max(window, 2.0 * width)
+
+    in_window = (
+        (freq >= fstart - 0.5 * df - margin)
+        & (freq < fstop + 0.5 * df + margin)
+        & flag
+        & ~gap
+    )
+    close = in_window & (freq >= fstart - near) & (freq <= fstop + near)
+
+    # Thin the frequencies that are farther away
+    far = np.flatnonzero(in_window & ~close)
+    room = max(max_train - np.sum(close), 50)
+
+    train = close.copy()
+    if far.size > 0:
+        train[far[:: int(np.ceil(far.size / room))]] = True
+
+    return train
+
+
+def _interpolate_log_gain(freq, lgain, train, test, length_scale, noise):
+    """Interpolate the log gain with a gaussian process regression.
+
+    A straight line is fit to the log gain at the training frequencies and
+    subtracted.  The residual is then interpolated with a gaussian process
+    regression (`sklearn.gaussian_process.GaussianProcessRegressor`), using a Matern
+    function (nu = 3/2) with a fixed correlation length to describe the covariance
+    between frequencies, an amplitude that is fit by maximising the marginal
+    likelihood, and white noise of known variance.  The real and imaginary parts
+    (log amplitude and phase) are interpolated with the same kernel.
+
+    Parameters
+    ----------
+    freq : np.ndarray[nfreq,]
+        Frequencies in MHz.
+    lgain : np.ndarray[nfreq,]
+        Complex log gain of a single input (see `log_gain`).
+    train : np.ndarray[nfreq,]
+        Boolean array indicating the frequencies to train on.
+    test : np.ndarray[nfreq,]
+        Boolean array indicating the frequencies to predict.
+    length_scale : float
+        Correlation length in frequency in MHz.
+    noise : float
+        Variance of the noise in each of the real and imaginary parts of the log gain.
+
+    Returns
+    -------
+    pred : np.ndarray[ntest,]
+        Interpolated complex log gain at the test frequencies.
+    var : np.ndarray[ntest,]
+        Expected variance of the interpolated complex log gain, summed over the real
+        and imaginary parts (``var(ln|g|) + var(phase)``).
+    """
+    from sklearn import gaussian_process
+    from sklearn.gaussian_process.kernels import ConstantKernel, Matern
+
+    xtrain = freq[train]
+    xtest = freq[test]
+    ytrain = np.stack((lgain[train].real, lgain[train].imag), axis=-1)
+
+    # Fit and subtract a straight line
+    x0 = np.mean(xtrain)
+    atrain = np.vander(xtrain - x0, 2)
+    atest = np.vander(xtest - x0, 2)
+    coeff = np.linalg.lstsq(atrain, ytrain, rcond=None)[0]
+    ytrain = ytrain - atrain @ coeff
+
+    # Initial estimate of the variance of the residual
+    var = max(0.5 * np.mean(np.sum(ytrain**2, axis=-1)), 1e-12)
+
+    # Define kernel
+    kernel = ConstantKernel(
+        constant_value=var, constant_value_bounds=(1e-3 * var, 10.0 * var)
+    ) * Matern(length_scale=length_scale, length_scale_bounds="fixed", nu=1.5)
+
+    # Regress against the training frequencies
+    gp = gaussian_process.GaussianProcessRegressor(kernel=kernel, alpha=noise)
+    gp.fit(xtrain[:, np.newaxis], ytrain)
+
+    # Predict, adding the straight line back
+    ypred, err_ypred = gp.predict(xtest[:, np.newaxis], return_std=True)
+    ypred = ypred + atest @ coeff
+
+    # Total variance of the complex log gain: the sum of the variances of the real
+    # (log amplitude) and imaginary (phase) parts.  Older versions of sklearn return
+    # a single standard deviation shared by both parts.
+    if err_ypred.ndim > 1:
+        var = np.sum(err_ypred**2, axis=-1)
+    else:
+        var = 2.0 * err_ypred**2
+
+    return ypred[:, 0] + 1.0j * ypred[:, 1], var
+
+
+def interpolate_gain_full(
+    freq,
+    gain,
+    weight,
+    flag=None,
+    length_scale=30.0,
+    wide_gap=30.0,
+    window=150.0,
+    near=20.0,
+    max_train=800,
+    min_valid=50,
+):
+    """Replace gain at flagged frequencies with interpolated values, over the full band.
+
+    Similar to `interpolate_gain`, but interpolates the log of the gain (log amplitude
+    and unwrapped phase, see `log_gain`) rather than its real and imaginary parts, so
+    that the interpolation follows the delay of each input and does not decrease in
+    amplitude across wide gaps.  Each contiguous block of flagged frequencies (gap) is
+    interpolated separately:
+
+    - gaps narrower than `wide_gap`: gaussian process regression of the log gain,
+      using a Matern function with correlation length `length_scale`, a straight-line
+      mean, and the measured channel-to-channel noise (see `_interpolate_log_gain`),
+      trained on the good frequencies around the gap;
+    - gaps of `wide_gap` or wider: linear interpolation of the log gain between the
+      edges of the gap.  The structure in the gain decorrelates over ~10-20 MHz, so
+      it cannot be predicted across these gaps.
+
+    In both cases the weight of an interpolated gain is the inverse of the variance
+    of the complex gain predicted by the gaussian process,
+    ``1 / (|g|^2 [var(ln|g|) + var(phase)])``.  This is the same quantity as the weight
+    of a measured gain, which is the inverse of the quadrature sum of the amplitude
+    and phase uncertainties (see `FitAmpPhase.uncertainty`).
+
+    Parameters
+    ----------
+    freq : np.ndarray[nfreq,]
+        Frequencies in MHz.  Must be on a regular grid.
+    gain : np.ndarray[nfreq, ninput]
+        Complex gain for each input and frequency.
+    weight : np.ndarray[nfreq, ninput]
+        Uncertainty on the complex gain, expressed as inverse variance.
+    flag : np.ndarray[nfreq, ninput]
+        Boolean array indicating the good (True) and bad (False) gains.
+        If not provided, then it will be determined by evaluating `weight > 0.0`.
+    length_scale : float
+        Correlation length in frequency in MHz.
+    wide_gap : float
+        Gaps at least this wide (MHz) are interpolated linearly.
+    window : float
+        The gaussian process is trained on the good frequencies within
+        max(window, 2 x gap width) MHz of the gap.
+    near : float
+        All good frequencies within this distance from the gap (MHz) are used for
+        training.  Those farther away are thinned to at most `max_train` in total.
+    max_train : int
+        Maximum number of frequencies used for training.
+    min_valid : int
+        Inputs with fewer good frequencies than this are returned unchanged.
+
+    Returns
+    -------
+    interp_gain : np.ndarray[nfreq, ninput]
+        For frequencies with `flag = True`, this will be equal to gain.
+        For frequencies with `flag = False`, this will be an interpolation
+        of the gains with `flag = True`.
+    interp_weight : np.ndarray[nfreq, ninput]
+        For frequencies with `flag = True`, this will be equal to weight.
+        For frequencies with `flag = False`, this will be the expected
+        uncertainty on the interpolation, expressed as inverse variance.
+        Zero if a gap has fewer than 10 good frequencies around it to train on.
+
+    Notes
+    -----
+    Tested by removing gaps from well-measured parts of the band in the gains of
+    two nights (all inputs) and comparing the interpolation with the measured gains.
+    Median errors in amplitude and phase: 0.04 % and 0.03 deg for a single frequency,
+    0.6 % and 0.5 deg for a 10 MHz gap, 3.7 % and 3.0 deg for 30 MHz, and 10.6 % and
+    8.7 deg for 180 MHz.  The uncertainty predicted by the gaussian process (the
+    weight) matches these errors for gaps up to ~2 MHz and overestimates them by a
+    factor of 1.5-2.5 for wider gaps.
+    """
+    import warnings
+    from sklearn.exceptions import ConvergenceWarning
+
+    if flag is None:
+        flag = weight > 0.0
+
+    # Gains that are zero or not finite cannot be interpolated in log
+    flag = np.asarray(flag, dtype=bool) & (np.abs(gain) > 0.0) & np.isfinite(gain)
+
+    nfreq, ninput = gain.shape
+    df = np.median(np.diff(freq))
+
+    interp_gain = gain.copy()
+    interp_weight = weight.copy()
+
+    for ii in range(ninput):
+        good = flag[:, ii]
+
+        # Skip inputs with too few good frequencies or nothing to interpolate
+        if (np.sum(good) < min_valid) or np.all(good):
+            continue
+
+        lgain = log_gain(freq, gain[:, ii], good)
+
+        noise = _white_noise_variance(lgain, good)
+        if not np.isfinite(noise) or noise <= 0.0:
+            noise = 1e-6
+
+        igood = np.flatnonzero(good)
+
+        # Find the start and end of each gap
+        edges = np.diff(np.concatenate(([0], (~good).astype(int), [0])))
+        starts, stops = np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)
+
+        for start, stop in zip(starts, stops):
+            gap = np.zeros(nfreq, dtype=bool)
+            gap[start:stop] = True
+
+            # Linear interpolation of the log gain between the edges of the gap
+            linear = np.interp(
+                freq[gap], freq[igood], lgain[igood].real
+            ) + 1.0j * np.interp(freq[gap], freq[igood], lgain[igood].imag)
+
+            train = _training_frequencies(freq, good, gap, window, near, max_train)
+
+            if np.sum(train) >= 10:
+                with warnings.catch_warnings():
+                    warnings.filterwarnings(
+                        "ignore", category=ConvergenceWarning, module="sklearn"
+                    )
+                    pred, var = _interpolate_log_gain(
+                        freq, lgain, train, gap, length_scale, noise
+                    )
+
+                # Use the linear interpolation across wide gaps
+                if (stop - start) * df >= wide_gap:
+                    pred = linear
+            else:
+                # Not enough data to estimate the uncertainty
+                pred, var = linear, np.zeros(stop - start)
+
+            interp_gain[start:stop, ii] = np.exp(pred)
+            interp_weight[start:stop, ii] = invert_no_zero(
+                np.abs(interp_gain[start:stop, ii]) ** 2 * np.clip(var, 0.0, None)
+            )
+
+    return interp_gain, interp_weight
