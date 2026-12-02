@@ -4,6 +4,7 @@ import logging
 from abc import ABCMeta, abstractmethod
 
 import numpy as np
+import scipy.linalg
 import scipy.stats
 from caput.algorithms import invert_no_zero
 from scipy.linalg import inv, lstsq
@@ -1418,3 +1419,264 @@ def interpolate_gain_quiet(*args, **kwargs):
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", category=ConvergenceWarning, module="sklearn")
         return interpolate_gain(*args, **kwargs)
+
+
+# ---------------------------------------------------------------------------
+# Filling every channel of a gain spectrum
+# ---------------------------------------------------------------------------
+
+
+def gain_delay(freq, gain, flag):
+    """Delay of a gain spectrum.
+
+    The delay that maximises ``|sum g/|g| exp(-2 pi i nu tau)|`` over the valid
+    channels: the peak of the delay spectrum (FFT on the channel grid), refined.
+
+    Parameters
+    ----------
+    freq : np.ndarray[nfreq]
+        Frequencies in MHz, on a regular grid (gaps allowed).
+    gain : np.ndarray[nfreq]
+        Complex gains of one input.
+    flag : np.ndarray[nfreq] of bool
+        Valid channels.
+
+    Returns
+    -------
+    tau : float
+        Delay in microseconds.
+    """
+    if flag.sum() < 2:
+        return 0.0
+    df = np.median(np.diff(freq))
+    idx = np.rint((freq - freq[0]) / df).astype(int)
+    u = np.zeros(idx[-1] + 1, dtype=np.complex128)
+    u[idx[flag]] = gain[flag] / np.abs(gain[flag])
+    nfft = 2 ** int(np.ceil(np.log2(16 * u.size)))
+    t = np.fft.fftfreq(nfft, df)
+    t0 = t[np.argmax(np.abs(np.fft.fft(u, nfft)))]
+    tt = t0 + np.linspace(-2, 2, 401) / (nfft * df)
+    v = gain[flag] / np.abs(gain[flag])
+    return tt[np.argmax(np.abs(np.exp(-2j * np.pi * np.outer(tt, freq[flag])) @ v))]
+
+
+def log_gain(freq, gain, flag, max_step=2.0):
+    """Complex logarithm of a gain spectrum, with the phase followed across gaps.
+
+    ``ln|g| + i phase`` on the valid channels (0 elsewhere). The phase is unwrapped
+    after removing the input's delay (:func:`gain_delay`), within each run of valid
+    channels and from one run to the next, and the delay is added back. Across a wide
+    gap the phase therefore follows the delay; unwrapping alone would take the
+    shortest way round, which is wrong once the delay turns the phase by more than
+    half a turn across the gap.
+
+    Parameters
+    ----------
+    freq : np.ndarray[nfreq]
+        Frequencies in MHz.
+    gain : np.ndarray[nfreq]
+        Complex gains of one input.
+    flag : np.ndarray[nfreq] of bool
+        Valid channels.
+    max_step : float
+        Runs of valid channels are split at gaps wider than this (MHz).
+
+    Returns
+    -------
+    y : np.ndarray[nfreq] of complex
+    """
+    y = np.zeros(freq.size, dtype=np.complex128)
+    idx = np.flatnonzero(flag)
+    if idx.size == 0:
+        return y
+    tau = gain_delay(freq, gain, flag)
+    f = freq[idx]
+    ph = np.angle(gain[idx] * np.exp(-2j * np.pi * f * tau))
+    out = np.empty(idx.size)
+    prev = None
+    for seg in np.split(np.arange(idx.size), np.flatnonzero(np.diff(f) > max_step) + 1):
+        p = np.unwrap(ph[seg])
+        if prev is not None:
+            p += 2 * np.pi * np.round((out[prev][-1] - p[0]) / (2 * np.pi))
+        out[seg] = p
+        prev = seg
+    y[idx] = np.log(np.abs(gain[idx])) + 1j * (out + 2 * np.pi * f * tau)
+    return y
+
+
+def _mad(x):
+    return 1.4826 * np.median(np.abs(x - np.median(x)))
+
+
+def _white_var(y, flag):
+    """Complex variance of the channel-to-channel part of y (second differences)."""
+    m = flag[1:-1] & flag[:-2] & flag[2:]
+    if m.sum() < 10:
+        return np.nan
+    s = (y[1:-1] - 0.5 * (y[:-2] + y[2:]))[m] / np.sqrt(1.5)
+    return _mad(s.real) ** 2 + _mad(s.imag) ** 2
+
+
+def _matern32(dist, length):
+    q = np.sqrt(3) * np.abs(dist) / length
+    return (1 + q) * np.exp(-q)
+
+
+def _krige(x, y, train, test, length, noise):
+    """Universal kriging of complex y, linear mean, Matern 3/2, amplitude by ML.
+
+    Returns the prediction and its variance at the test points.
+    """
+    xt, yt, xs = x[train], y[train], x[test]
+    x0 = xt.mean()
+    F = np.vander((xt - x0) / 100.0, 2)
+    Fs = np.vander((xs - x0) / 100.0, 2)
+    Mtt = _matern32(xt[:, None] - xt[None, :], length)
+    r = yt - F @ np.linalg.lstsq(F, yt, rcond=None)[0]
+    ev, U = np.linalg.eigh(Mtt)
+    p = np.abs(U.T @ r) ** 2
+    amps = np.mean(np.abs(r) ** 2) * np.logspace(-3, 1, 25)
+    ll = [
+        -(np.sum(np.log(a * ev + noise)) + np.sum(p / (a * ev + noise))) for a in amps
+    ]
+    amp = amps[int(np.argmax(ll))]
+    K = amp * Mtt + noise * np.eye(xt.size)
+    c = scipy.linalg.cho_factor(K, lower=True)
+    KiF = scipy.linalg.cho_solve(c, F)
+    Kiy = scipy.linalg.cho_solve(c, yt)
+    FKiF = F.T @ KiF
+    beta = np.linalg.solve(FKiF, F.T @ Kiy)
+    Ks = amp * _matern32(xs[:, None] - xt[None, :], length)
+    KiKs = scipy.linalg.cho_solve(c, Ks.T)
+    R = Fs - Ks @ KiF
+    var = (
+        amp
+        - np.sum(Ks * KiKs.T, axis=1)
+        + np.sum(R * np.linalg.solve(FKiF, R.T).T, axis=1)
+    )
+    return Fs @ beta + Ks @ scipy.linalg.cho_solve(c, yt - F @ beta), var
+
+
+def _training(freq, flag, gap, window, near, max_train):
+    """Valid channels near a gap: all within `near` MHz, thinned beyond `near`."""
+    df = np.median(np.diff(freq))
+    f0, f1 = freq[gap].min(), freq[gap].max()
+    width = f1 - f0 + df
+    m = max(window, 2 * width)
+    win = (freq >= f0 - df / 2 - m) & (freq < f1 + df / 2 + m) & flag & ~gap
+    close = win & (freq >= f0 - near) & (freq <= f1 + near)
+    far = np.flatnonzero(win & ~close)
+    room = max(max_train - close.sum(), 50)
+    tr = close.copy()
+    if far.size:
+        tr[far[:: int(np.ceil(far.size / room))]] = True
+    return tr
+
+
+def interpolate_gain_full(
+    freq,
+    gain,
+    weight,
+    flag=None,
+    length_scale=30.0,
+    wide_gap=30.0,
+    window=150.0,
+    near=20.0,
+    max_train=800,
+    min_valid=50,
+):
+    """Replace gain at flagged frequencies with interpolated values, over the full band.
+
+    Like :func:`interpolate_gain`, but works on ``ln g`` (:func:`log_gain`: log
+    amplitude and phase, the phase followed across gaps with the input's delay), so
+    that the amplitude and the phase are interpolated separately and the fill does not
+    sag in wide gaps. Each run of flagged channels (gap) is filled per input:
+
+    - gaps narrower than `wide_gap`: Gaussian-process regression of ``ln g`` (Matern
+      3/2 of length `length_scale`, amplitude by maximum likelihood, the measured
+      channel-to-channel noise, a linear mean fitted with the GP), from the valid
+      channels within max(`window`, 2 x gap width) MHz of the gap;
+    - wider gaps: linear interpolation of ``ln g`` between the edges of the gap. The
+      gain structure decorrelates within 10-20 MHz, so across wide gaps it cannot be
+      recovered from the gains; the linear fill keeps the level and the delay of the
+      edges.
+
+    The weight of an interpolated gain is the inverse of the variance the GP predicts
+    there (for wide gaps too), ``1 / (|g|^2 var(ln g))``.
+
+    Parameters
+    ----------
+    freq : np.ndarray[nfreq,]
+        Frequencies in MHz, on a regular grid.
+    gain : np.ndarray[nfreq, ninput]
+        Complex gain for each input and frequency.
+    weight : np.ndarray[nfreq, ninput]
+        Uncertainty on the complex gain, expressed as inverse variance.
+    flag : np.ndarray[nfreq, ninput]
+        Boolean array indicating the good (True) and bad (False) gains.
+        If not provided, then it will be determined by evaluating `weight > 0.0`.
+    length_scale : float
+        Correlation length in frequency in MHz.
+    wide_gap : float
+        Gaps at least this wide (MHz) are filled linearly.
+    window : float
+        The GP uses the valid channels within max(window, 2 x gap width) MHz of a gap.
+    near : float
+        All valid channels within this many MHz of the gap are used; beyond, they are
+        thinned so that at most `max_train` are used.
+    max_train : int
+        Largest number of channels in the GP.
+    min_valid : int
+        Inputs with fewer valid channels are left unchanged.
+
+    Returns
+    -------
+    interp_gain : np.ndarray[nfreq, ninput]
+        For frequencies with `flag = True`, this will be equal to gain.
+        For frequencies with `flag = False`, this will be an interpolation
+        of the gains with `flag = True`.
+    interp_weight : np.ndarray[nfreq, ninput]
+        For frequencies with `flag = True`, this will be equal to weight.
+        For frequencies with `flag = False`, this will be the expected
+        uncertainty on the interpolation.
+    """
+    freq = np.asarray(freq, dtype=np.float64)
+    if flag is None:
+        flag = weight > 0.0
+    flag = np.asarray(flag, dtype=bool) & (np.abs(gain) > 0) & np.isfinite(gain)
+    nfreq, ninput = gain.shape
+    df = np.median(np.diff(freq))
+
+    interp_gain = gain.copy()
+    interp_weight = weight.copy()
+
+    for ii in range(ninput):
+        ok = flag[:, ii]
+        if ok.sum() < min_valid or ok.all():
+            continue
+        y = log_gain(freq, gain[:, ii], ok)
+        noise = _white_var(y, ok)
+        if not np.isfinite(noise) or noise <= 0:
+            noise = 1e-6
+        valid = np.flatnonzero(ok)
+        dd = np.diff(np.r_[0, (~ok).astype(int), 0])
+        for a, b in zip(np.flatnonzero(dd == 1), np.flatnonzero(dd == -1)):
+            gap = np.zeros(nfreq, dtype=bool)
+            gap[a:b] = True
+            fg = freq[gap]
+            linear = np.interp(fg, freq[valid], y[valid].real) + 1j * np.interp(
+                fg, freq[valid], y[valid].imag
+            )
+            tr = _training(freq, ok, gap, window, near, max_train)
+            if tr.sum() >= 10:
+                pred, var = _krige(freq, y, tr, gap, length_scale, noise)
+                if (b - a) * df >= wide_gap:
+                    pred = linear
+            else:
+                pred, var = linear, np.zeros(b - a)
+            interp_gain[a:b, ii] = np.exp(pred)
+            interp_weight[a:b, ii] = invert_no_zero(
+                np.abs(interp_gain[a:b, ii]) ** 2 * np.clip(var, 0, None)
+            )
+
+    return interp_gain, interp_weight
