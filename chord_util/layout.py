@@ -3,12 +3,14 @@
 CHIME keeps its layout in a database (``ch_util.layout``). The pathfinder does not
 have one yet, so these are two small text files kept with the package:
 
-- ``data/pathfinder_layout.txt``: the inputs (label, channel id, east and north
-  positions in metres, polarisation), one row per input, in the order of the
+- ``data/pathfinder_layout.txt``: the inputs (label, channel id, east, north and
+  up positions in metres, polarisation), one row per input, in the order of the
   X-engine data. This does not change from night to night. It is made from the
-  ``feed_positions_m`` attribute of an X-engine file (:func:`layout_from_file`,
-  :func:`write_layout`), which has the positions of the X-engine configuration at
-  full precision. :func:`check_layout` compares it with another file.
+  ``feed_positions_m`` and ``grid_orientation`` attributes of an X-engine file
+  (:func:`layout_from_file`, :func:`write_layout`), which have the positions of
+  the X-engine configuration at full precision. The X-engine's grid is not
+  level, and its beamformer and fringestop use these positions
+  (:func:`enu_positions`). :func:`check_layout` compares it with another file.
 - ``data/pathfinder_feedmask.yaml``: the history of the bad inputs. Each entry holds
   from its ``start`` time (UTC) until the next one (:func:`bad_inputs_at`). A new
   entry is added after the inspection of a night (:func:`update_feedmask`).
@@ -35,8 +37,33 @@ _LAYOUT_DTYPE = [
     ("chan_id", "u2"),
     ("ew_m", "f8"),
     ("ns_m", "f8"),
+    ("up_m", "f8"),
     ("pol", "U1"),
 ]
+
+
+def enu_positions(feed_positions_m, grid_orientation=None):
+    """East, north and up [m] of positions given on the X-engine's grid.
+
+    Parameters
+    ----------
+    feed_positions_m : array_like, shape (ninput, 3) or (ninput, 2)
+        Positions on the grid (the ``feed_positions_m`` of an X-engine file).
+    grid_orientation : array_like, shape (3, 3), optional
+        The grid's x, y and z axes (rows) in east, north, up (the
+        ``grid_orientation`` of an X-engine file). Default a level grid with x
+        east and y north.
+
+    Returns
+    -------
+    enu : np.ndarray, shape (ninput, 3)
+    """
+    pos = np.atleast_2d(np.asarray(feed_positions_m, dtype=np.float64))
+    if pos.shape[1] == 2:
+        pos = np.column_stack([pos, np.zeros(len(pos))])
+    if grid_orientation is None:
+        return pos
+    return pos @ np.asarray(grid_orientation, dtype=np.float64).reshape(3, 3)
 
 
 def _labels(fh):
@@ -60,11 +87,13 @@ def layout_from_file(fname):
     -------
     layout : np.ndarray
         One entry per input, in the order of the data: ``label``, ``chan_id``,
-        ``ew_m``, ``ns_m``, ``pol``.
+        ``ew_m``, ``ns_m``, ``up_m``, ``pol``.
     """
     with h5py.File(fname, "r") as fh:
         labels = _labels(fh)
-        pos = np.asarray(fh.attrs["feed_positions_m"], dtype=np.float64)
+        pos = enu_positions(
+            fh.attrs["feed_positions_m"], fh.attrs.get("grid_orientation")
+        )
         pol = np.asarray(fh["index_map/pol"][:]).astype(int)
 
     out = np.zeros(len(labels), dtype=_LAYOUT_DTYPE)
@@ -72,6 +101,7 @@ def layout_from_file(fname):
     out["chan_id"] = np.arange(len(labels))
     out["ew_m"] = pos[:, 0]
     out["ns_m"] = pos[:, 1]
+    out["up_m"] = pos[:, 2]
     out["pol"] = np.array(["X", "Y"])[pol]
     return out
 
@@ -88,18 +118,42 @@ def write_layout(fname, outfile=LAYOUT_FILE):
             "in the order of the X-engine data.\n"
         )
         src = f"{Path(fname).parent.name}/{Path(fname).name}"
-        fh.write(f"# From feed_positions_m of {src} (east, north; metres).\n")
-        fh.write("# label chan_id ew_m ns_m pol\n")
+        fh.write(
+            f"# From feed_positions_m and grid_orientation of {src} "
+            "(east, north, up; metres).\n"
+        )
+        fh.write("# label chan_id ew_m ns_m up_m pol\n")
         for row in layout:
-            ew, ns = float(row["ew_m"]), float(row["ns_m"])
-            fh.write(f"{row['label']} {row['chan_id']} {ew!r} {ns!r} {row['pol']}\n")
+            ew, ns, up = float(row["ew_m"]), float(row["ns_m"]), float(row["up_m"])
+            fh.write(
+                f"{row['label']} {row['chan_id']} {ew!r} {ns!r} {up!r} {row['pol']}\n"
+            )
 
 
 def read_layout(path=None):
-    """Read a layout text file (default: the pathfinder layout of this package)."""
-    return np.genfromtxt(
-        path or LAYOUT_FILE, dtype=_LAYOUT_DTYPE, encoding=None, comments="#", ndmin=1
+    """Read a layout text file (default: the pathfinder layout of this package).
+
+    A file without the ``up_m`` column (a level layout) reads with ``up_m`` 0.
+    """
+    path = path or LAYOUT_FILE
+    with open(path) as fh:
+        rows = (line.split() for line in fh if not line.lstrip().startswith("#"))
+        ncol = next((len(row) for row in rows if row), len(_LAYOUT_DTYPE))
+    if ncol == len(_LAYOUT_DTYPE):
+        return np.genfromtxt(
+            path, dtype=_LAYOUT_DTYPE, encoding=None, comments="#", ndmin=1
+        )
+    level = np.genfromtxt(
+        path,
+        dtype=[field for field in _LAYOUT_DTYPE if field[0] != "up_m"],
+        encoding=None,
+        comments="#",
+        ndmin=1,
     )
+    out = np.zeros(len(level), dtype=_LAYOUT_DTYPE)
+    for name in level.dtype.names:
+        out[name] = level[name]
+    return out
 
 
 def check_layout(fname, path=None, tol=1e-6):
@@ -119,7 +173,7 @@ def check_layout(fname, path=None, tol=1e-6):
         for i in np.flatnonzero(a["label"] != b["label"])
     ]
     out += [f"pol of {a['label'][i]}" for i in np.flatnonzero(a["pol"] != b["pol"])]
-    off = np.hypot(a["ew_m"] - b["ew_m"], a["ns_m"] - b["ns_m"])
+    off = np.sqrt(sum((a[k] - b[k]) ** 2 for k in ("ew_m", "ns_m", "up_m")))
     out += [
         f"position of {a['label'][i]} differs by {off[i]:.2e} m"
         for i in np.flatnonzero(off > tol)
