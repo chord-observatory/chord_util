@@ -34,6 +34,7 @@ def test_layout_roundtrip_full_precision(xfile, tmp_path):
     assert list(lay["label"]) == ["A01X", "A02X", "A01Y", "A02Y"]
     assert list(lay["pol"]) == ["X", "X", "Y", "Y"]
     assert lay["ew_m"][1] == 6.300156854906823  # exact: no rounding in the file
+    assert (lay["x_m"][1], lay["y_m"][1]) == (6.300156854906823, 8.500058)
     assert layout.check_layout(xfile, out) == []
 
 
@@ -64,17 +65,47 @@ def test_layout_of_a_grid_that_is_not_level(xfile, tmp_path):
     assert lay["up_m"][1] == pytest.approx(-0.012068, abs=1e-6)
     out = tmp_path / "layout.txt"
     layout.write_layout(xfile, out)
-    assert layout.read_layout(out)["up_m"][1] == lay["up_m"][1]
+    read = layout.read_layout(out)
+    assert read["up_m"][1] == lay["up_m"][1]
+    # The positions on the grid stay those of the X-engine, whatever its orientation
+    assert (read["x_m"][1], read["y_m"][1]) == (6.300156854906823, 8.500058)
     assert layout.check_layout(xfile, out) == []
 
 
 def test_read_layout_without_heights(tmp_path):
     out = tmp_path / "layout.txt"
-    out.write_text("# label chan_id ew_m ns_m pol\nA01X 0 0.0 0.0 X\nA02X 1 6.3 0.0 X\n")
+    out.write_text(
+        "# label chan_id ew_m ns_m pol\nA01X 0 0.0 0.0 X\nA02X 1 6.3 0.0 X\n"
+    )
     lay = layout.read_layout(out)
     assert list(lay["ew_m"]) == [0.0, 6.3]
     assert list(lay["up_m"]) == [0.0, 0.0]
     assert list(lay["pol"]) == ["X", "X"]
+    assert list(lay["x_m"]) == [0.0, 6.3] and list(lay["y_m"]) == [0.0, 0.0]
+
+
+def test_read_layout_with_heights_without_the_grid(tmp_path):
+    out = tmp_path / "layout.txt"
+    out.write_text(
+        "# label chan_id ew_m ns_m up_m pol\n"
+        "A01X 0 0.0 0.0 0.0 X\nA02X 1 6.3 0.0 -0.05 X\n"
+    )
+    lay = layout.read_layout(out)
+    assert list(lay["up_m"]) == [0.0, -0.05]
+    assert np.all(np.isnan(lay["x_m"])) and np.all(np.isnan(lay["y_m"]))
+
+
+def test_the_pathfinder_layout_is_a_regular_grid():
+    lay = layout.read_layout()
+    assert len(lay) == 128
+    for name, spacing in (("x_m", 6.300156854906823), ("y_m", 8.500057809796308)):
+        steps = lay[name] / spacing
+        assert np.allclose(steps, np.rint(steps), rtol=0, atol=1e-6)
+        assert np.rint(steps).max() == 7
+    # The same positions along true east, north and up: no more than the tilt away
+    assert np.ptp(lay["up_m"]) > 0.5
+    assert np.abs(lay["ew_m"] - lay["x_m"]).max() < 5e-3
+    assert np.abs(lay["ns_m"] - lay["y_m"]).max() < 5e-3
 
 
 def test_feedmask_history(tmp_path):
